@@ -8,7 +8,7 @@ use clipboard_win::{formats, get_clipboard, set_clipboard};
 
 // Commands to send to the injector thread
 enum InjectorCommand {
-    InjectText(String, mpsc::Sender<Result<(), String>>),
+    InjectText(String, bool, mpsc::Sender<Result<(), String>>),
 }
 
 pub struct TextInjector {
@@ -36,8 +36,8 @@ impl TextInjector {
 
             loop {
                 match rx.recv() {
-                    Ok(InjectorCommand::InjectText(text, response_tx)) => {
-                        let result = inject_text_impl(&mut enigo, &text);
+                    Ok(InjectorCommand::InjectText(text, immediate, response_tx)) => {
+                        let result = inject_text_impl(&mut enigo, &text, immediate);
                         let _ = response_tx.send(result);
                     }
                     Err(_) => {
@@ -51,10 +51,10 @@ impl TextInjector {
         Self { command_sender: tx }
     }
 
-    pub fn inject_text(&mut self, text: &str) -> Result<(), String> {
+    pub fn inject_text(&mut self, text: &str, immediate: bool) -> Result<(), String> {
         let (response_tx, response_rx) = mpsc::channel();
         self.command_sender
-            .send(InjectorCommand::InjectText(text.to_string(), response_tx))
+            .send(InjectorCommand::InjectText(text.to_string(), immediate, response_tx))
             .map_err(|e| format!("Failed to send inject command: {}", e))?;
 
         response_rx
@@ -63,9 +63,10 @@ impl TextInjector {
     }
 }
 
-fn inject_text_impl(enigo: &mut Enigo, text: &str) -> Result<(), String> {
-    // Small delay to ensure target window is focused
-    thread::sleep(Duration::from_millis(100));
+fn inject_text_impl(enigo: &mut Enigo, text: &str, immediate: bool) -> Result<(), String> {
+    if !immediate {
+        thread::sleep(Duration::from_millis(100));
+    }
 
     // Save original clipboard content
     let original_clipboard = get_clipboard_text();
@@ -82,7 +83,9 @@ fn inject_text_impl(enigo: &mut Enigo, text: &str) -> Result<(), String> {
     enigo
         .key(modifier, enigo::Direction::Press)
         .map_err(|e| format!("Failed to press modifier: {}", e))?;
-    thread::sleep(Duration::from_millis(50));
+    if !immediate {
+        thread::sleep(Duration::from_millis(50));
+    }
     enigo
         .key(Key::Unicode('v'), enigo::Direction::Click)
         .map_err(|e| format!("Failed to press V: {}", e))?;

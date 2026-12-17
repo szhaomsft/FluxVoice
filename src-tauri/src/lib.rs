@@ -42,7 +42,7 @@ pub fn run() {
                 recorder,
                 injector,
                 screen_context: Mutex::new(None),
-                recording_config: Mutex::new(None),
+                recording: Mutex::new(None),
             });
 
             // Position main window
@@ -147,7 +147,6 @@ pub fn run() {
             commands::start_recording,
             commands::stop_recording,
             commands::get_audio_level,
-            commands::transcribe_and_insert,
             commands::open_config_window,
             commands::save_history_item,
             commands::load_history,

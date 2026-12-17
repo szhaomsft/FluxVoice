@@ -178,54 +178,23 @@ export function useAudioRecording() {
     setRecordingState('processing');
     setRecordingStartTime(null);
 
-    let audioData: number[] | null = null;
-
-    // Step 1: Stop recording (must always succeed to reset backend state)
-    const stopStarted = performance.now();
-    try {
-      console.log('[useAudioRecording] Calling invoke stop_recording...');
-      audioData = await invoke<number[]>('stop_recording');
-      stages.push({ stage: 'stop_invoke_including_ipc_ms', duration_ms: performance.now() - stopStarted });
-      console.log('[useAudioRecording] stop_recording returned, audio data length:', audioData?.length ?? 0);
-      // Set upload size (audioData is array of bytes)
-      if (audioData) {
-        setUploadSize(audioData.length);
-      }
-    } catch (err) {
-      console.error('[useAudioRecording] Failed to stop recording:', err);
-      setError(err as string);
-      setRecordingState('idle'); // Immediately return to idle so user can retry
-      setAudioLevel(0);
-      setUploadSize(null);
-      setRecordingDuration(0);
-      isOperationInProgress = false;
-      stages.push({ stage: 'stop_invoke_including_ipc_ms', duration_ms: performance.now() - stopStarted });
-      reportTiming(false);
-      // Clear error message after 3 seconds
-      setTimeout(() => {
-        setError(null);
-      }, 3000);
-      return;
-    }
-
-    // Step 2: Transcribe (can fail independently)
+    // Rust finishes the turn and inserts text before returning audio for History.
     let success = false;
     const transcriptionStarted = performance.now();
     try {
-      console.log('[useAudioRecording] Calling invoke transcribe_and_insert...');
       const result = await invoke<{
         original: string;
         polished: string | null;
         final_text: string;
         post_processing_mode: string;
         warning: string | null;
-      }>('transcribe_and_insert', {
-        audioData,
-      });
+        audio_data: number[];
+      }>('stop_recording');
+      const audioData = result.audio_data;
+      setUploadSize(audioData.length);
       stages.push({ stage: 'transcribe_insert_invoke_including_ipc_ms', duration_ms: performance.now() - transcriptionStarted });
       stages.push({ stage: 'release_handler_to_result_ms', duration_ms: performance.now() - releaseStarted });
       success = true;
-      console.log('[useAudioRecording] Transcription result:', result.original.substring(0, 50) + '...');
       console.log('[useAudioRecording] Post-processing mode:', result.post_processing_mode);
       if (result.warning) {
         console.warn('[useAudioRecording] Post-processing warning:', result.warning);
@@ -237,7 +206,7 @@ export function useAudioRecording() {
       if (result.final_text && result.final_text.trim()) {
         const timestamp = Date.now();
         // Update UI immediately
-        addToHistory(result.original, result.polished, result.final_text, audioData ?? undefined, timestamp);
+        addToHistory(result.original, result.polished, result.final_text, audioData, timestamp);
         queuePersistence({
           original: result.original,
           polished: result.polished,

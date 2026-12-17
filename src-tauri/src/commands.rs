@@ -1,4 +1,4 @@
-use crate::audio::{format::AudioFormat, AudioRecorder};
+use crate::audio::{format::AudioFormat, recorder::{samples_to_wav, FOUNDRY_RATE}, AudioRecorder};
 use crate::azure::{foundry, openai, speech};
 use crate::config::{store, AppConfig, SttModel};
 use crate::input::TextInjector;
@@ -36,7 +36,7 @@ pub struct AppState {
     pub recorder: Arc<Mutex<AudioRecorder>>,
     pub injector: Arc<Mutex<TextInjector>>,
     pub screen_context: Mutex<Option<Result<crate::screen_context::Capture, String>>>,
-    pub recording_config: Mutex<Option<AppConfig>>,
+    pub recording: Mutex<Option<(AppConfig, Option<foundry::Turn>)>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -46,6 +46,13 @@ pub struct TranscriptionResult {
     pub final_text: String,
     pub post_processing_mode: String,
     pub warning: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct CompletedRecording {
+    #[serde(flatten)]
+    result: TranscriptionResult,
+    audio_data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +214,10 @@ pub async fn save_config_cmd(app: tauri::AppHandle, config: AppConfig) -> Result
 pub async fn start_recording(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let config = store::load_config(&app)?;
     validate_backend(&config)?;
+    let mut recording = state.recording.lock().await;
+    if recording.is_some() || IS_TRANSCRIBING.load(Ordering::SeqCst) {
+        return Err("A recording is already in progress.".into());
+    }
     let mut screen_context = state.screen_context.lock().await;
     *screen_context = None;
     let capture = if !config.foundry.enabled && config.features.screen_phrase_hints_enabled {
@@ -215,8 +226,11 @@ pub async fn start_recording(app: tauri::AppHandle, state: State<'_, AppState>) 
         None
     };
     let mut recorder = state.recorder.lock().await;
-    recorder.start_recording()?;
-    *state.recording_config.lock().await = Some(config.clone());
+    recorder.start_recording(config.foundry.enabled)?;
+    let turn = config.foundry.enabled.then(|| {
+        foundry::Turn::start(config.clone(), recorder.streaming_audio())
+    });
+    *recording = Some((config.clone(), turn));
     *screen_context = capture;
     drop(screen_context);
     drop(recorder);
@@ -240,40 +254,17 @@ pub async fn start_recording(app: tauri::AppHandle, state: State<'_, AppState>) 
 }
 
 #[tauri::command]
-pub async fn stop_recording(state: State<'_, AppState>) -> Result<Vec<u8>, String> {
-    let started = Instant::now();
-    let mut recorder = state.recorder.lock().await;
-    println!("[latency] recorder_lock_wait_ms={:.1}", started.elapsed().as_secs_f64() * 1000.0);
-    let format = match state.recording_config.lock().await.as_ref() {
-        Some(config) if config.foundry.enabled => AudioFormat::Wav,
-        Some(config) if config.language.stt_model == SttModel::MaiTranscribe2 => AudioFormat::Mp3,
-        _ => AudioFormat::Ogg,
-    };
-    let result = recorder.stop_recording(format);
-    drop(recorder);
-    if result.is_err() {
-        state.screen_context.lock().await.take();
-        state.recording_config.lock().await.take();
-    }
-    println!("[latency] stop_command_ms={:.1} success={}", started.elapsed().as_secs_f64() * 1000.0, result.is_ok());
-    result
-}
-
-#[tauri::command]
 pub async fn get_audio_level(state: State<'_, AppState>) -> Result<f32, String> {
     let recorder = state.recorder.lock().await;
     Ok(recorder.get_audio_level())
 }
 
 #[tauri::command]
-pub async fn transcribe_and_insert(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    audio_data: Vec<u8>,
-) -> Result<TranscriptionResult, String> {
+pub async fn stop_recording(state: State<'_, AppState>) -> Result<CompletedRecording, String> {
+    let release = Instant::now();
     // Prevent concurrent transcription operations
     if IS_TRANSCRIBING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        log::warn!("transcribe_and_insert called while another transcription is in progress - ignoring");
+        log::warn!("Duplicate recording release while transcription is in progress");
         return Err("Transcription already in progress".to_string());
     }
 
@@ -285,36 +276,48 @@ pub async fn transcribe_and_insert(
         }
     }
     let _guard = TranscriptionGuard;
+    let (config, turn) = state.recording.lock().await.take().ok_or("No active recording.")?;
     let capture = state.screen_context.lock().await.take();
-
-    // Load config
-    let config_started = Instant::now();
-    let config = match state.recording_config.lock().await.take() {
-        Some(config) => config,
-        None => store::load_config(&app)?,
-    };
-    println!("[latency] config_load_ms={:.1}", config_started.elapsed().as_secs_f64() * 1000.0);
-
-    let result = if config.foundry.enabled {
-        let (original, final_text) = foundry::transcribe(&config, &audio_data).await?;
-        TranscriptionResult {
+    enum HistoryAudio {
+        Foundry(Vec<f32>),
+        Encoded(Vec<u8>),
+    }
+    let (result, audio) = if let Some(turn) = turn {
+        state.recorder.lock().await.finish_stream()?;
+        println!("[latency] foundry_capture_stop_ms={}", release.elapsed().as_millis());
+        let (original, final_text, samples) = turn.finish().await?;
+        println!("[latency] foundry_release_to_text_ms={}", release.elapsed().as_millis());
+        let result = TranscriptionResult {
             polished: (original != final_text).then(|| final_text.clone()),
             original,
             final_text,
             post_processing_mode: config.features.post_processing_mode.clone(),
             warning: None,
-        }
+        };
+        (result, HistoryAudio::Foundry(samples))
     } else {
-        transcribe_azure(&config, audio_data, capture).await?
+        let format = if config.language.stt_model == SttModel::MaiTranscribe2 {
+            AudioFormat::Mp3
+        } else {
+            AudioFormat::Ogg
+        };
+        let data = state.recorder.lock().await.stop_recording(format)?;
+        let result = transcribe_azure(&config, data.clone(), capture).await?;
+        (result, HistoryAudio::Encoded(data))
     };
     if config.features.auto_insert_enabled {
         let insertion_started = Instant::now();
         let mut injector = state.injector.lock().await;
-        let insertion_result = injector.inject_text(&result.final_text);
+        let insertion_result = injector.inject_text(&result.final_text, config.foundry.enabled);
         println!("[latency] text_insertion_ms={:.1} success={}", insertion_started.elapsed().as_secs_f64() * 1000.0, insertion_result.is_ok());
         insertion_result?;
+        println!("[latency] release_to_insertion_complete_ms={}", release.elapsed().as_millis());
     }
-    Ok(result)
+    let audio_data = match audio {
+        HistoryAudio::Foundry(samples) => samples_to_wav(&samples, FOUNDRY_RATE)?,
+        HistoryAudio::Encoded(data) => data,
+    };
+    Ok(CompletedRecording { result, audio_data })
 }
 
 async fn transcribe_azure(

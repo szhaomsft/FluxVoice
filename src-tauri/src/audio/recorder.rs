@@ -10,6 +10,8 @@ use ogg::writing::PacketWriteEndInfo;
 
 const TARGET_SAMPLE_RATE: u32 = 16000; // Optimal for Azure Speech Service
 pub(crate) const FOUNDRY_RATE: u32 = 24000;
+mod streaming;
+pub(crate) use streaming::StreamingAudio;
 const OPUS_FRAME_SIZE: usize = 960; // 60ms at 16kHz (recommended for voice)
 
 pub struct AudioRecorder {
@@ -56,17 +58,13 @@ impl AudioRecorder {
         }
     }
 
-    pub fn start_recording(&mut self) -> Result<(), String> {
+    pub fn start_recording(&mut self, streaming: bool) -> Result<(), String> {
         self.finish_recording_thread()?;
 
-        // Clear previous buffer
-        {
-            let mut buffer = self.buffer.lock().unwrap();
-            let prev_len = buffer.len();
-            buffer.clear();
-            log::info!("Cleared previous buffer ({} samples)", prev_len);
-            println!(">>> Cleared previous buffer ({} samples)", prev_len);
-        }
+        // Never let a finishing stream read the next recording's samples or format.
+        self.buffer = Arc::default();
+        self.source_sample_rate = Arc::new(StdMutex::new(TARGET_SAMPLE_RATE));
+        self.source_channels = Arc::new(StdMutex::new(1));
 
         // Clear any pending stop sender
         self.stop_sender = None;
@@ -129,6 +127,11 @@ impl AudioRecorder {
 
             // Use the device's native config (don't override sample rate/channels)
             let config = supported_config.config();
+            let capacity = if streaming {
+                streaming::capture_limit(config.sample_rate.0 as usize, config.channels as usize)
+            } else {
+                usize::MAX
+            };
 
             // Store the actual sample rate and channels for resampling later
             if let Ok(mut rate) = source_sample_rate.lock() {
@@ -162,13 +165,13 @@ impl AudioRecorder {
 
             let stream = match supported_config.sample_format() {
                 SampleFormat::F32 => {
-                    build_stream_with_logging::<f32>(&device, &config, buffer_for_callback, sample_counter_for_callback, err_fn)
+                    build_stream_with_logging::<f32>(&device, &config, buffer_for_callback, capacity, sample_counter_for_callback, err_fn)
                 }
                 SampleFormat::I16 => {
-                    build_stream_with_logging::<i16>(&device, &config, buffer_for_callback, sample_counter_for_callback, err_fn)
+                    build_stream_with_logging::<i16>(&device, &config, buffer_for_callback, capacity, sample_counter_for_callback, err_fn)
                 }
                 SampleFormat::U16 => {
-                    build_stream_with_logging::<u16>(&device, &config, buffer_for_callback, sample_counter_for_callback, err_fn)
+                    build_stream_with_logging::<u16>(&device, &config, buffer_for_callback, capacity, sample_counter_for_callback, err_fn)
                 }
                 sample_format => {
                     log::error!("Unsupported sample format: {}", sample_format);
@@ -319,6 +322,7 @@ impl AudioRecorder {
             // A failed send means the worker has already exited; joining reports its result.
             let _ = sender.send(());
         }
+
         let result = match self.recording_thread.take() {
             Some(worker) => worker.join()
                 .map_err(|_| "Audio recording thread panicked".to_string())
@@ -357,6 +361,7 @@ fn build_stream_with_logging<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     buffer: Arc<StdMutex<Vec<f32>>>,
+    capacity: usize,
     sample_counter: Arc<StdMutex<usize>>,
     err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream, String>
@@ -376,7 +381,9 @@ where
                 if let Ok(mut buf) = buffer.lock() {
                     let prev_len = buf.len();
                     // Convert all samples to f32 (keep all channels, we'll convert to mono later)
-                    for sample in data {
+                    // A full streaming buffer is terminal; the sender reports
+                    // overflow instead of committing a truncated utterance.
+                    for sample in data.iter().take(capacity.saturating_sub(prev_len)) {
                         buf.push(f32::from_sample_(*sample));
                     }
 
@@ -471,6 +478,10 @@ fn samples_to_mp3(samples: &[f32]) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
+fn pcm16(sample: f32) -> i16 {
+    (sample * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16
+}
+
 pub(crate) fn samples_to_wav(samples: &[f32], rate: u32) -> Result<Vec<u8>, String> {
     let mut cursor = Cursor::new(Vec::new());
     let spec = hound::WavSpec {
@@ -482,8 +493,7 @@ pub(crate) fn samples_to_wav(samples: &[f32], rate: u32) -> Result<Vec<u8>, Stri
     let mut writer = hound::WavWriter::new(&mut cursor, spec)
         .map_err(|error| format!("Failed to create WAV recording: {}", error))?;
     for sample in samples {
-        let pcm = (*sample * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-        writer.write_sample(pcm)
+        writer.write_sample(pcm16(*sample))
             .map_err(|error| format!("Failed to write WAV recording: {}", error))?;
     }
     writer.finalize().map_err(|error| format!("Failed to finalize WAV recording: {}", error))?;
