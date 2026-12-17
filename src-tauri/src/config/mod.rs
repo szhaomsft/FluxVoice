@@ -3,11 +3,37 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
+    #[serde(default)]
+    pub foundry: FoundryConfig,
     pub azure: AzureConfig,
     pub hotkey: HotkeyConfig,
     pub language: LanguageConfig,
     pub ui: UIConfig,
     pub features: FeatureConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundryConfig {
+    pub enabled: bool,
+    pub resource: String,
+    pub project: String,
+    pub agent: String,
+    pub deployment: String,
+    pub transcription_model: String,
+}
+
+impl Default for FoundryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            resource: String::new(),
+            project: String::new(),
+            agent: String::new(),
+            deployment: String::new(),
+            transcription_model: "azure-speech".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +144,7 @@ impl FeatureConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            foundry: FoundryConfig::default(),
             azure: AzureConfig {
                 speech_key: String::new(),
                 speech_region: "eastus".to_string(),

@@ -1,9 +1,19 @@
 export interface AppConfig {
+  foundry: FoundryConfig;
   azure: AzureConfig;
   hotkey: HotkeyConfig;
   language: LanguageConfig;
   ui: UIConfig;
   features: FeatureConfig;
+}
+
+export interface FoundryConfig {
+  enabled: boolean;
+  resource: string;
+  project: string;
+  agent: string;
+  deployment: string;
+  transcriptionModel: string;
 }
 
 export interface AzureConfig {

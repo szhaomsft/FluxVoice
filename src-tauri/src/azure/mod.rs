@@ -1,3 +1,4 @@
+pub mod foundry;
 pub mod openai;
 pub mod speech;
 

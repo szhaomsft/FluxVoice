@@ -55,6 +55,7 @@ export const ConfigPage: React.FC = () => {
     );
   }
 
+  const foundry = localConfig.foundry;
   const isCapsLockShortcut = localConfig.hotkey.modifier1 === 'None'
     && !localConfig.hotkey.modifier2 && localConfig.hotkey.key === 'CapsLock';
   const isDefaultShortcut = localConfig.hotkey.modifier1 === 'Ctrl'
@@ -108,7 +109,36 @@ export const ConfigPage: React.FC = () => {
             <div className="space-y-6">
             {/* Azure Settings */}
             <div className="bg-white dark:bg-gray-800 rounded-lg shadow" style={{ padding: '24px 32px' }}>
-              <h2 className="text-xl font-semibold mb-4 text-gray-900 dark:text-white">Azure Configuration</h2>
+              <h2 className="text-xl font-semibold mb-4 text-gray-900 dark:text-white">Voice backend</h2>
+              <select aria-label="Voice backend" className="w-full p-2 mb-4 rounded border dark:bg-gray-700 dark:text-white"
+                value={foundry.enabled ? 'foundry' : 'azure'}
+                onChange={e => setLocalConfig({ ...localConfig, foundry: { ...foundry, enabled: e.target.value === 'foundry' } })}>
+                <option value="azure">Azure Speech + OpenAI (keys)</option>
+                <option value="foundry">Foundry Voice First agent (Microsoft Entra)</option>
+              </select>
+              {foundry.enabled ? (
+                <div className="space-y-4 text-gray-700 dark:text-gray-300">
+                  <p className="text-sm">
+                    Sign in with Azure CLI (az login). Audio is stored in Foundry and in local History.
+                    No screen hints or subscription keys are sent.
+                  </p>
+                  {([
+                    ['resource', 'Foundry resource name (not a URL)'],
+                    ['project', 'Project name'],
+                    ['agent', 'Voice agent name'],
+                    ['deployment', 'Expected text model deployment (GPT 6 Luna)'],
+                    ['transcriptionModel', 'Speech recognition model ID'],
+                  ] as const).map(([field, label]) => (
+                    <label key={field} className="block text-sm font-medium">
+                      {label}
+                      <Input value={foundry[field]} onChange={e => setLocalConfig({
+                        ...localConfig, foundry: { ...foundry, [field]: e.target.value },
+                      })} />
+                    </label>
+                  ))}
+                  <p className="text-sm">Use azure-speech or the exact MAI Transcribe 2 ID confirmed by your Foundry administrator. The agent controls the text model.</p>
+                </div>
+              ) : (
               <div className="space-y-4">
                 <div>
                   <label className="block text-sm font-medium mb-1 text-gray-700 dark:text-gray-300">
@@ -195,13 +225,14 @@ export const ConfigPage: React.FC = () => {
                   />
                 </div>
               </div>
+              )}
             </div>
 
             {/* General Settings */}
             <div className="bg-white dark:bg-gray-800 rounded-lg shadow" style={{ padding: '24px 32px' }}>
               <h2 className="text-xl font-semibold mb-4 text-gray-900 dark:text-white">General Settings</h2>
               <div className="space-y-4">
-                <div>
+                {!foundry.enabled && <div>
                   <label htmlFor="stt-model" className="block text-sm font-medium mb-1 text-gray-700 dark:text-gray-300">
                     Speech-to-Text Model
                   </label>
@@ -231,7 +262,7 @@ export const ConfigPage: React.FC = () => {
                         : 'MAI-Transcribe-2 uses 48 kbps mono MP3 audio and supports automatic multilingual detection or one explicit language hint. Requires a supported Azure Speech region.'}
                     {' '}Changes apply to the next recording. Polish and translation settings remain separate.
                   </p>
-                </div>
+                </div>}
 
                 <div className="flex items-center justify-between">
                   <div>
@@ -255,7 +286,7 @@ export const ConfigPage: React.FC = () => {
                     }
                     className="px-3 py-2 bg-white dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm text-gray-900 dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-amber-500 cursor-pointer"
                   >
-                    <option value="none">None</option>
+                    <option value="none">{foundry.enabled ? 'Dictation' : 'None'}</option>
                     <option value="polish">Polish</option>
                     <option value="translate">Translate</option>
                   </select>
@@ -326,6 +357,7 @@ export const ConfigPage: React.FC = () => {
                   />
                 </div>
 
+                {!foundry.enabled && <>
                 <div className="flex items-center justify-between gap-4">
                   <div>
                     <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
@@ -399,6 +431,7 @@ export const ConfigPage: React.FC = () => {
                   )}
                 </div>
 
+                </>}
                 <div>
                   <label htmlFor="recording-shortcut" className="block text-sm font-medium mb-1 text-gray-700 dark:text-gray-300">
                     Recording Shortcut

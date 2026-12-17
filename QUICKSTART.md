@@ -42,6 +42,8 @@ npm run tauri dev
 
 ## 📱 First Run Configuration
 
+For keyless dictation or translation, follow [Foundry Voice First setup](README.md#foundry-voice-first-microsoft-entra) instead of the Azure key steps below. This mode stores recordings both locally and in Foundry.
+
 1. **Launch the app** - A small floating window appears
 2. **Click the window** - Opens configuration page
 3. **Enter Azure credentials**:

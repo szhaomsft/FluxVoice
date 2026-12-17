@@ -1,5 +1,5 @@
-use crate::audio::AudioRecorder;
-use crate::azure::{openai, speech};
+use crate::audio::{format::AudioFormat, AudioRecorder};
+use crate::azure::{foundry, openai, speech};
 use crate::config::{store, AppConfig, SttModel};
 use crate::input::TextInjector;
 use crate::hotkey::{parse_hotkey, HotkeyManager};
@@ -158,9 +158,17 @@ pub async fn get_config(app: tauri::AppHandle) -> Result<AppConfig, String> {
     store::load_config(&app)
 }
 
+fn validate_backend(config: &AppConfig) -> Result<(), String> {
+    if config.foundry.enabled {
+        foundry::validate(config)
+    } else {
+        speech::validate_model_settings(&config.language)
+    }
+}
+
 #[tauri::command]
 pub async fn save_config_cmd(app: tauri::AppHandle, config: AppConfig) -> Result<(), String> {
-    speech::validate_model_settings(&config.language)?;
+    validate_backend(&config)?;
     let (modifiers, key) = parse_hotkey(&config.hotkey)?;
     let manager = app.try_state::<Arc<Mutex<HotkeyManager>>>()
         .ok_or_else(|| "Recording shortcut manager is unavailable".to_string())?;
@@ -198,11 +206,10 @@ pub async fn save_config_cmd(app: tauri::AppHandle, config: AppConfig) -> Result
 #[tauri::command]
 pub async fn start_recording(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let config = store::load_config(&app)?;
-    speech::validate_model_settings(&config.language)?;
+    validate_backend(&config)?;
     let mut screen_context = state.screen_context.lock().await;
     *screen_context = None;
-    println!("[screen-context] enabled={}", config.features.screen_phrase_hints_enabled);
-    let capture = if config.features.screen_phrase_hints_enabled {
+    let capture = if !config.foundry.enabled && config.features.screen_phrase_hints_enabled {
         Some(crate::screen_context::start_capture())
     } else {
         None
@@ -213,6 +220,9 @@ pub async fn start_recording(app: tauri::AppHandle, state: State<'_, AppState>) 
     *screen_context = capture;
     drop(screen_context);
     drop(recorder);
+    if config.foundry.enabled {
+        return Ok(());
+    }
     tauri::async_runtime::spawn(async move {
         let openai_endpoint = if config.features.post_processing_mode != "none"
             && !config.azure.openai_key.is_empty()
@@ -234,9 +244,12 @@ pub async fn stop_recording(state: State<'_, AppState>) -> Result<Vec<u8>, Strin
     let started = Instant::now();
     let mut recorder = state.recorder.lock().await;
     println!("[latency] recorder_lock_wait_ms={:.1}", started.elapsed().as_secs_f64() * 1000.0);
-    let use_mp3 = state.recording_config.lock().await.as_ref()
-        .is_some_and(|config| config.language.stt_model == SttModel::MaiTranscribe2);
-    let result = recorder.stop_recording(use_mp3);
+    let format = match state.recording_config.lock().await.as_ref() {
+        Some(config) if config.foundry.enabled => AudioFormat::Wav,
+        Some(config) if config.language.stt_model == SttModel::MaiTranscribe2 => AudioFormat::Mp3,
+        _ => AudioFormat::Ogg,
+    };
+    let result = recorder.stop_recording(format);
     drop(recorder);
     if result.is_err() {
         state.screen_context.lock().await.take();
@@ -282,7 +295,33 @@ pub async fn transcribe_and_insert(
     };
     println!("[latency] config_load_ms={:.1}", config_started.elapsed().as_secs_f64() * 1000.0);
 
-    // Validate Azure credentials
+    let result = if config.foundry.enabled {
+        let (original, final_text) = foundry::transcribe(&config, &audio_data).await?;
+        TranscriptionResult {
+            polished: (original != final_text).then(|| final_text.clone()),
+            original,
+            final_text,
+            post_processing_mode: config.features.post_processing_mode.clone(),
+            warning: None,
+        }
+    } else {
+        transcribe_azure(&config, audio_data, capture).await?
+    };
+    if config.features.auto_insert_enabled {
+        let insertion_started = Instant::now();
+        let mut injector = state.injector.lock().await;
+        let insertion_result = injector.inject_text(&result.final_text);
+        println!("[latency] text_insertion_ms={:.1} success={}", insertion_started.elapsed().as_secs_f64() * 1000.0, insertion_result.is_ok());
+        insertion_result?;
+    }
+    Ok(result)
+}
+
+async fn transcribe_azure(
+    config: &AppConfig,
+    audio_data: Vec<u8>,
+    capture: Option<Result<crate::screen_context::Capture, String>>,
+) -> Result<TranscriptionResult, String> {
     if config.azure.speech_key.is_empty() {
         return Err("Azure Speech key not configured".to_string());
     }
@@ -407,15 +446,6 @@ pub async fn transcribe_and_insert(
         Some(warnings.join("; "))
     };
     println!("[latency] post_processing_ms={:.1} mode={} warning={}", processing_started.elapsed().as_secs_f64() * 1000.0, mode, warning.is_some());
-
-    // Insert into active window if enabled
-    if config.features.auto_insert_enabled {
-        let insertion_started = Instant::now();
-        let mut injector = state.injector.lock().await;
-        let insertion_result = injector.inject_text(&final_text);
-        println!("[latency] text_insertion_ms={:.1} success={}", insertion_started.elapsed().as_secs_f64() * 1000.0, insertion_result.is_ok());
-        insertion_result?;
-    }
 
     Ok(TranscriptionResult {
         original: transcript,
