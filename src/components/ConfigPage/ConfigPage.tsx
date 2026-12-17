@@ -119,7 +119,9 @@ export const ConfigPage: React.FC = () => {
               {foundry.enabled ? (
                 <div className="space-y-4 text-gray-700 dark:text-gray-300">
                   <p className="text-sm">
-                    Sign in with Azure CLI (az login). Audio is stored in Foundry and in local History.
+                    Sign in with Azure CLI (az login). FluxVoice requests Foundry audio storage for
+                    each session and saves successful recordings in local History. Verify cloud
+                    retention in your Foundry project.
                     No screen hints or subscription keys are sent.
                   </p>
                   {([

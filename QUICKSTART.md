@@ -42,7 +42,7 @@ npm run tauri dev
 
 ## 📱 First Run Configuration
 
-For keyless dictation or translation, follow [Foundry Voice First setup](README.md#foundry-voice-first-microsoft-entra) instead of the Azure key steps below. This mode stores recordings both locally and in Foundry.
+For keyless dictation or translation, follow [Foundry Voice First setup](README.md#foundry-voice-first-microsoft-entra) instead of the Azure key steps below. Successful recordings are saved locally. FluxVoice requests cloud storage for each session; verify audio retention in the selected Foundry project.
 
 1. **Launch the app** - A small floating window appears
 2. **Click the window** - Opens configuration page
