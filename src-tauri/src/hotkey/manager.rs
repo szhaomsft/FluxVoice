@@ -4,12 +4,11 @@ use global_hotkey::{
 };
 use std::sync::mpsc;
 use std::thread;
-use tauri::Emitter;
+use std::time::Instant;
+use tauri::{Emitter, Manager};
 
 #[cfg(target_os = "windows")]
 use super::caps_lock::CapsLockHook;
-#[cfg(target_os = "windows")]
-use tauri::Manager;
 
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -73,7 +72,11 @@ impl HotkeyManager {
             #[cfg(target_os = "windows")]
             let mut caps_hook: Option<CapsLockHook> = None;
 
-            let emit_event = |state: HotKeyState| {
+            let emit_event = |state: HotKeyState, observed: Instant| {
+                let app_state = app_handle.state::<crate::commands::AppState>();
+                if let Ok(mut release) = app_state.hotkey_release.lock() {
+                    *release = (state == HotKeyState::Released).then_some(observed);
+                }
                 #[cfg(target_os = "windows")]
                 if state == HotKeyState::Pressed {
                     if let Err(error) = crate::floating_window::raise_window(window_handle) {
@@ -107,14 +110,14 @@ impl HotkeyManager {
                         .is_some_and(|hotkey| hotkey.id() == event.id)
                     {
                         pressed = event.state == HotKeyState::Pressed;
-                        emit_event(event.state);
+                        emit_event(event.state, Instant::now());
                     }
                 }
                 #[cfg(target_os = "windows")]
                 if let Some(hook) = &caps_hook {
-                    while let Ok(state) = hook.events.try_recv() {
+                    while let Ok((state, observed)) = hook.events.try_recv() {
                         pressed = state == HotKeyState::Pressed;
-                        emit_event(state);
+                        emit_event(state, observed);
                     }
                 }
 

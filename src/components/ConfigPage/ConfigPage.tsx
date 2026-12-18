@@ -128,7 +128,7 @@ export const ConfigPage: React.FC = () => {
                     ['resource', 'Foundry resource name (not a URL)'],
                     ['project', 'Project name'],
                     ['agent', 'Voice agent name'],
-                    ['deployment', 'Expected text model deployment (GPT 6 Luna)'],
+                    ['deployment', 'Expected text model or deployment name'],
                     ['transcriptionModel', 'Speech recognition model ID'],
                   ] as const).map(([field, label]) => (
                     <label key={field} className="block text-sm font-medium">

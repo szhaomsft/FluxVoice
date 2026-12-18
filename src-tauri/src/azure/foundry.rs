@@ -147,8 +147,20 @@ async fn authorization() -> Result<HeaderValue, String> {
     Ok(header)
 }
 
+pub async fn warm_auth() {
+    let started = Instant::now();
+    match tokio::time::timeout(Duration::from_secs(10), authorization()).await {
+        Ok(Ok(_)) => println!(
+            "[latency] foundry_auth_prefetch_ms={}",
+            started.elapsed().as_millis()
+        ),
+        Ok(Err(e)) => log::warn!("Foundry token prefetch failed: {e}"),
+        Err(_) => log::warn!("Foundry token prefetch timed out; will retry at recording start"),
+    }
+}
+
 pub struct Turn {
-    release: Option<oneshot::Sender<()>>,
+    release: Option<oneshot::Sender<Instant>>,
     job: JoinHandle<Result<(String, String, Vec<f32>), String>>,
 }
 
@@ -200,7 +212,7 @@ impl Turn {
     pub async fn finish(mut self) -> Result<(String, String, Vec<f32>), String> {
         // A closed receiver means the worker has already returned its error.
         if let Some(tx) = self.release.take() {
-            let _ = tx.send(());
+            let _ = tx.send(Instant::now());
         }
         tokio::time::timeout(Duration::from_secs(90), &mut self.job)
             .await
@@ -309,19 +321,28 @@ async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
         }}),
     )
     .await?;
-    let updated = wait_for(ws, "session.updated").await?;
+    // Foundry may send the agent defaults before the requested update. The
+    // acknowledgement has no client event ID, so check the effective settings.
+    let mut updated = wait_for(ws, "session.updated").await?;
+    if updated["session"]["tool_choice"] == "auto" {
+        updated = wait_for(ws, "session.updated").await?;
+    }
     let session = &updated["session"];
     let input = &session["audio"]["input"];
     if session["model"] != f.deployment || input["transcription"]["model"] != f.transcription_model
     {
         return Err(format!("Foundry model mismatch: received {} with STT {}. Check the deployment and transcription model.", session["model"], input["transcription"]["model"]));
     }
-    if session["output_modalities"] != json!(["text"])
+    if session["tool_choice"] != "none"
+        || session["output_modalities"] != json!(["text"])
         || !input["turn_detection"].is_null()
         || input["format"]["type"] != "audio/pcm"
         || input["format"]["rate"] != FOUNDRY_RATE
     {
-        return Err("Foundry did not confirm text output and manual 24 kHz PCM input.".into());
+        return Err(
+            "Foundry did not confirm disabled tools, text output and manual 24 kHz PCM input."
+                .into(),
+        );
     }
     Ok(())
 }
@@ -330,25 +351,33 @@ async fn run_turn<S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
     config: &AppConfig,
     mut audio: StreamingAudio,
-    mut released: oneshot::Receiver<()>,
+    mut released: oneshot::Receiver<Instant>,
 ) -> Result<(String, String, Vec<f32>), String> {
-    let mut finished = false;
+    let ready = Instant::now();
+    let mut stopped = None;
     loop {
-        while let Some(chunk) = audio.next_chunk(finished)? {
+        while let Some(chunk) = audio.next_chunk(stopped.is_some())? {
             send(
                 ws,
                 json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(chunk)}),
             )
             .await?;
         }
-        if finished {
+        if let Some(stopped) = stopped {
+            println!(
+                "[latency] foundry_setup_after_stop_ms={}",
+                ready.saturating_duration_since(stopped).as_millis()
+            );
+            println!(
+                "[latency] foundry_upload_tail_ms={}",
+                ready.max(stopped).elapsed().as_millis()
+            );
             break;
         }
         tokio::select! {
             biased;
             result = &mut released => {
-                result.map_err(|_| "Recording cancelled.")?;
-                finished = true;
+                stopped = Some(result.map_err(|_| "Recording cancelled.")?);
             }
             event = next_event(ws, "recording release") => {
                 if matches!(event?["type"].as_str(), Some("response.created" | "response.done")) {
@@ -371,6 +400,7 @@ async fn run_turn<S: AsyncRead + AsyncWrite + Unpin>(
     .await?;
     let mut original = None;
     let mut text = None;
+    let mut first_text = None;
     while original.is_none() || text.is_none() {
         let event = next_event(ws, "transcription and response").await?;
         match event["type"].as_str() {
@@ -387,7 +417,20 @@ async fn run_turn<S: AsyncRead + AsyncWrite + Unpin>(
                         .to_owned(),
                 );
             }
+            Some("response.output_text.delta") if first_text.is_none() => {
+                first_text = Some(Instant::now());
+                println!(
+                    "[latency] foundry_commit_to_first_text_ms={}",
+                    commit.elapsed().as_millis()
+                );
+            }
             Some("response.done") => {
+                if let Some(first) = first_text {
+                    println!(
+                        "[latency] foundry_first_text_to_done_ms={}",
+                        first.elapsed().as_millis()
+                    );
+                }
                 println!(
                     "[latency] foundry_commit_to_response_ms={}",
                     commit.elapsed().as_millis()
@@ -490,6 +533,15 @@ mod tests {
                 "azure-speech"
             );
             session["model"] = json!(model);
+            let mut defaults = session.clone();
+            defaults["tool_choice"] = json!("auto");
+            defaults["audio"]["input"]["turn_detection"] = json!({"type":"server_vad"});
+            send(
+                &mut server,
+                json!({"type":"session.updated","session":defaults}),
+            )
+            .await
+            .unwrap();
             send(
                 &mut server,
                 json!({"type":"session.updated","session":session}),
@@ -509,7 +561,7 @@ mod tests {
             }
             assert_eq!(pcm, 8191i16.to_le_bytes().repeat(12000));
             source.lock().unwrap().push(-0.5);
-            release.send(()).unwrap();
+            release.send(Instant::now()).unwrap();
             let last = wait_for(&mut server, "input_audio_buffer.append")
                 .await
                 .unwrap();
@@ -614,6 +666,7 @@ mod tests {
         let mut config = fixture();
         config.foundry =
             serde_json::from_str(&std::env::var("FLUXVOICE_TEST_AGENT").unwrap()).unwrap();
+        config.features.post_processing_mode = "polish".into();
         validate(&config).unwrap();
         let reader =
             hound::WavReader::open(std::env::var("FLUXVOICE_SYNTHETIC_WAV").unwrap()).unwrap();
@@ -623,7 +676,9 @@ mod tests {
             .into_samples::<i16>()
             .map(|s| s.unwrap() as f32 / 32767.0)
             .collect();
-        for run in 1..=3 {
+        // Match a launch where the user waits for the desktop to be ready.
+        warm_auth().await;
+        for run in 1..=5 {
             let audio = StreamingAudio::synthetic();
             let source = audio.source();
             let start = tokio::time::Instant::now();
@@ -645,7 +700,10 @@ mod tests {
             );
             assert_eq!(history.len(), samples.len());
             for result in [original, text] {
-                assert!(result.to_lowercase().contains("blue notebook"));
+                assert_eq!(
+                    result.trim().trim_end_matches('.').to_lowercase(),
+                    "the blue notebook is on the table"
+                );
             }
         }
     }

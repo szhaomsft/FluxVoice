@@ -189,10 +189,13 @@ export function useAudioRecording() {
         post_processing_mode: string;
         warning: string | null;
         audio_data: number[];
+        command_ms: number;
       }>('stop_recording');
+      const invokeMs = performance.now() - transcriptionStarted;
+      stages.push({ stage: 'stop_ipc_and_scheduling_ms', duration_ms: Math.max(0, invokeMs - result.command_ms) });
       const audioData = result.audio_data;
       setUploadSize(audioData.length);
-      stages.push({ stage: 'transcribe_insert_invoke_including_ipc_ms', duration_ms: performance.now() - transcriptionStarted });
+      stages.push({ stage: 'transcribe_insert_invoke_including_ipc_ms', duration_ms: invokeMs });
       stages.push({ stage: 'release_handler_to_result_ms', duration_ms: performance.now() - releaseStarted });
       success = true;
       console.log('[useAudioRecording] Post-processing mode:', result.post_processing_mode);

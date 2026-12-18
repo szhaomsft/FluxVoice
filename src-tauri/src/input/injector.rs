@@ -1,14 +1,15 @@
 use enigo::{Enigo, Key, Keyboard, Settings};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 
 #[cfg(target_os = "windows")]
 use clipboard_win::{formats, get_clipboard, set_clipboard};
 
 // Commands to send to the injector thread
 enum InjectorCommand {
-    InjectText(String, bool, mpsc::Sender<Result<(), String>>),
+    InjectText(String, bool, oneshot::Sender<Result<Instant, String>>),
 }
 
 pub struct TextInjector {
@@ -51,19 +52,19 @@ impl TextInjector {
         Self { command_sender: tx }
     }
 
-    pub fn inject_text(&mut self, text: &str, immediate: bool) -> Result<(), String> {
-        let (response_tx, response_rx) = mpsc::channel();
+    pub async fn inject_text(&mut self, text: &str, immediate: bool) -> Result<Instant, String> {
+        let (response_tx, response_rx) = oneshot::channel();
         self.command_sender
             .send(InjectorCommand::InjectText(text.to_string(), immediate, response_tx))
             .map_err(|e| format!("Failed to send inject command: {}", e))?;
 
         response_rx
-            .recv()
+            .await
             .map_err(|e| format!("Failed to receive inject response: {}", e))?
     }
 }
 
-fn inject_text_impl(enigo: &mut Enigo, text: &str, immediate: bool) -> Result<(), String> {
+fn inject_text_impl(enigo: &mut Enigo, text: &str, immediate: bool) -> Result<Instant, String> {
     if !immediate {
         thread::sleep(Duration::from_millis(100));
     }
@@ -89,6 +90,7 @@ fn inject_text_impl(enigo: &mut Enigo, text: &str, immediate: bool) -> Result<()
     enigo
         .key(Key::Unicode('v'), enigo::Direction::Click)
         .map_err(|e| format!("Failed to press V: {}", e))?;
+    let dispatched = Instant::now();
     thread::sleep(Duration::from_millis(50));
     enigo
         .key(modifier, enigo::Direction::Release)
@@ -102,8 +104,8 @@ fn inject_text_impl(enigo: &mut Enigo, text: &str, immediate: bool) -> Result<()
         }
     }
 
-    log::info!("Text injected successfully");
-    Ok(())
+    println!("[latency] paste_to_clipboard_cleanup_ms={}", dispatched.elapsed().as_millis());
+    Ok(dispatched)
 }
 
 #[cfg(target_os = "windows")]

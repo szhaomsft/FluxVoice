@@ -37,6 +37,7 @@ pub struct AppState {
     pub injector: Arc<Mutex<TextInjector>>,
     pub screen_context: Mutex<Option<Result<crate::screen_context::Capture, String>>>,
     pub recording: Mutex<Option<(AppConfig, Option<foundry::Turn>)>>,
+    pub hotkey_release: std::sync::Mutex<Option<Instant>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,6 +54,7 @@ pub struct CompletedRecording {
     #[serde(flatten)]
     result: TranscriptionResult,
     audio_data: Vec<u8>,
+    command_ms: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,6 +278,10 @@ pub async fn stop_recording(state: State<'_, AppState>) -> Result<CompletedRecor
         }
     }
     let _guard = TranscriptionGuard;
+    let hotkey = state.hotkey_release.lock().ok().and_then(|mut t| t.take());
+    if let Some(observed) = hotkey {
+        println!("[latency] hotkey_to_stop_command_ms={:.1}", release.saturating_duration_since(observed).as_secs_f64() * 1000.0);
+    }
     let (config, turn) = state.recording.lock().await.take().ok_or("No active recording.")?;
     let capture = state.screen_context.lock().await.take();
     enum HistoryAudio {
@@ -308,16 +314,20 @@ pub async fn stop_recording(state: State<'_, AppState>) -> Result<CompletedRecor
     if config.features.auto_insert_enabled {
         let insertion_started = Instant::now();
         let mut injector = state.injector.lock().await;
-        let insertion_result = injector.inject_text(&result.final_text, config.foundry.enabled);
+        let insertion_result = injector.inject_text(&result.final_text, config.foundry.enabled).await;
         println!("[latency] text_insertion_ms={:.1} success={}", insertion_started.elapsed().as_secs_f64() * 1000.0, insertion_result.is_ok());
-        insertion_result?;
+        let paste = insertion_result?;
+        println!("[latency] release_to_paste_dispatch_ms={}", paste.duration_since(release).as_millis());
+        if let Some(observed) = hotkey {
+            println!("[latency] hotkey_to_paste_dispatch_ms={}", paste.duration_since(observed).as_millis());
+        }
         println!("[latency] release_to_insertion_complete_ms={}", release.elapsed().as_millis());
     }
     let audio_data = match audio {
         HistoryAudio::Foundry(samples) => samples_to_wav(&samples, FOUNDRY_RATE)?,
         HistoryAudio::Encoded(data) => data,
     };
-    Ok(CompletedRecording { result, audio_data })
+    Ok(CompletedRecording { result, audio_data, command_ms: release.elapsed().as_secs_f64() * 1000.0 })
 }
 
 async fn transcribe_azure(
@@ -488,6 +498,22 @@ pub async fn save_history_item(
     app: tauri::AppHandle,
     item: TranscriptionHistoryItem,
 ) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || persist_history_item(app, item))
+        .await.map_err(|e| format!("History worker failed: {e}"))?
+}
+
+fn prepend_history(
+    history: Option<serde_json::Value>,
+    item: TranscriptionHistoryItem,
+) -> Result<serde_json::Value, String> {
+    let mut history = history.unwrap_or_else(|| serde_json::json!([]));
+    let entries = history.as_array_mut().ok_or("Saved history is not an array")?;
+    entries.insert(0, serde_json::to_value(item)
+        .map_err(|e| format!("Failed to serialize history item: {e}"))?);
+    Ok(history)
+}
+
+fn persist_history_item(app: tauri::AppHandle, item: TranscriptionHistoryItem) -> Result<(), String> {
     let started = Instant::now();
     use tauri_plugin_store::StoreExt;
 
@@ -495,27 +521,15 @@ pub async fn save_history_item(
         .store(HISTORY_STORE_FILE)
         .map_err(|e| format!("Failed to open history store: {}", e))?;
 
-    // Load existing history
-    let mut history: Vec<TranscriptionHistoryItem> = store
-        .get("history")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
-
-    // Add new item at the beginning
-    history.insert(0, item);
-
-    // Save back
-    let history_value = serde_json::to_value(&history)
-        .map_err(|e| format!("Failed to serialize history: {}", e))?;
-
-    store.set("history", history_value);
+    // Keep previous WAVs in their stored form instead of decoding, cloning
+    // and re-encoding every byte of every previous recording.
+    store.set("history", prepend_history(store.get("history"), item)?);
 
     // Immediately flush to disk
     store
         .save()
         .map_err(|e| format!("Failed to save history store: {}", e))?;
 
-    log::info!("History item saved to disk, total items: {}", history.len());
     println!("[latency] background_history_save_ms={:.1}", started.elapsed().as_secs_f64() * 1000.0);
 
     Ok(())
@@ -723,6 +737,24 @@ pub async fn load_window_position(app: tauri::AppHandle) -> Result<Option<Window
         .and_then(|v| serde_json::from_value(v.clone()).ok());
 
     Ok(position)
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn prepending_preserves_older_recordings_and_rejects_a_broken_store() {
+        let item = TranscriptionHistoryItem {
+            original: "one".into(), polished: None, final_text: "one".into(),
+            timestamp: 1, audio_data: Some(vec![10, 20, 30]),
+        };
+        let older = serde_json::json!({"audio_data": [0, 255], "other": true});
+        let result = prepend_history(Some(serde_json::json!([older])), item.clone()).unwrap();
+        assert_eq!(result[1], older);
+        assert_eq!(result[0]["audio_data"], serde_json::json!([10, 20, 30]));
+        assert!(prepend_history(Some(serde_json::json!({})), item).is_err());
+    }
 }
 
 #[cfg(test)]
