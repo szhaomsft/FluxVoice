@@ -1,6 +1,7 @@
 use global_hotkey::HotKeyState;
 use std::cell::RefCell;
 use std::sync::mpsc;
+use std::time::Instant;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -41,8 +42,11 @@ impl KeyState {
     }
 }
 
+type TimedKeyEvent = (HotKeyState, Instant);
+type HookState = (KeyState, mpsc::Sender<TimedKeyEvent>);
+
 thread_local! {
-    static STATE: RefCell<Option<(KeyState, mpsc::Sender<HotKeyState>)>> = const { RefCell::new(None) };
+    static STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
@@ -57,7 +61,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM
                     keyboard.flags.contains(LLKHF_INJECTED),
                 );
                 if let Some(event) = event {
-                    if let Err(error) = sender.send(event) {
+                    if let Err(error) = sender.send((event, Instant::now())) {
                         log::error!("Failed to deliver Caps Lock event: {}", error);
                     }
                 }
@@ -76,7 +80,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, message: WPARAM, data: LPARAM
 
 pub(super) struct CapsLockHook {
     handle: HHOOK,
-    pub events: mpsc::Receiver<HotKeyState>,
+    pub events: mpsc::Receiver<TimedKeyEvent>,
 }
 
 impl CapsLockHook {

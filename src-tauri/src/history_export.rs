@@ -210,7 +210,7 @@ mod tests {
         )
         .unwrap();
         let audio = [
-            b"RIFF\0\0\0\0WAVEpcm".to_vec(),
+            crate::audio::recorder::samples_to_wav(&[0.25; 12000], 24000).unwrap(),
             b"OggSopus".to_vec(),
             b"ID3\x04\0\0\0\0\0\0mp3".to_vec(),
             vec![0xff, 0xf3, 0x68, 0xc4],

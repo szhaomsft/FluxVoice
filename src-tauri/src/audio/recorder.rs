@@ -1,3 +1,4 @@
+use super::format::AudioFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat};
 use std::io::Cursor;
@@ -8,6 +9,9 @@ use audiopus::{coder::Encoder, Application, Channels, SampleRate};
 use ogg::writing::PacketWriteEndInfo;
 
 const TARGET_SAMPLE_RATE: u32 = 16000; // Optimal for Azure Speech Service
+pub(crate) const FOUNDRY_RATE: u32 = 24000;
+mod streaming;
+pub(crate) use streaming::StreamingAudio;
 const OPUS_FRAME_SIZE: usize = 960; // 60ms at 16kHz (recommended for voice)
 
 pub struct AudioRecorder {
@@ -54,17 +58,13 @@ impl AudioRecorder {
         }
     }
 
-    pub fn start_recording(&mut self) -> Result<(), String> {
+    pub fn start_recording(&mut self, streaming: bool) -> Result<(), String> {
         self.finish_recording_thread()?;
 
-        // Clear previous buffer
-        {
-            let mut buffer = self.buffer.lock().unwrap();
-            let prev_len = buffer.len();
-            buffer.clear();
-            log::info!("Cleared previous buffer ({} samples)", prev_len);
-            println!(">>> Cleared previous buffer ({} samples)", prev_len);
-        }
+        // Never let a finishing stream read the next recording's samples or format.
+        self.buffer = Arc::default();
+        self.source_sample_rate = Arc::new(StdMutex::new(TARGET_SAMPLE_RATE));
+        self.source_channels = Arc::new(StdMutex::new(1));
 
         // Clear any pending stop sender
         self.stop_sender = None;
@@ -127,6 +127,11 @@ impl AudioRecorder {
 
             // Use the device's native config (don't override sample rate/channels)
             let config = supported_config.config();
+            let capacity = if streaming {
+                streaming::capture_limit(config.sample_rate.0 as usize, config.channels as usize)
+            } else {
+                usize::MAX
+            };
 
             // Store the actual sample rate and channels for resampling later
             if let Ok(mut rate) = source_sample_rate.lock() {
@@ -160,13 +165,13 @@ impl AudioRecorder {
 
             let stream = match supported_config.sample_format() {
                 SampleFormat::F32 => {
-                    build_stream_with_logging::<f32>(&device, &config, buffer_for_callback, sample_counter_for_callback, err_fn)
+                    build_stream_with_logging::<f32>(&device, &config, buffer_for_callback, capacity, sample_counter_for_callback, err_fn)
                 }
                 SampleFormat::I16 => {
-                    build_stream_with_logging::<i16>(&device, &config, buffer_for_callback, sample_counter_for_callback, err_fn)
+                    build_stream_with_logging::<i16>(&device, &config, buffer_for_callback, capacity, sample_counter_for_callback, err_fn)
                 }
                 SampleFormat::U16 => {
-                    build_stream_with_logging::<u16>(&device, &config, buffer_for_callback, sample_counter_for_callback, err_fn)
+                    build_stream_with_logging::<u16>(&device, &config, buffer_for_callback, capacity, sample_counter_for_callback, err_fn)
                 }
                 sample_format => {
                     log::error!("Unsupported sample format: {}", sample_format);
@@ -227,7 +232,7 @@ impl AudioRecorder {
         Ok(())
     }
 
-    pub fn stop_recording(&mut self, use_mp3: bool) -> Result<Vec<u8>, String> {
+    pub(crate) fn stop_recording(&mut self, format: AudioFormat) -> Result<Vec<u8>, String> {
         let started = std::time::Instant::now();
         log::info!("stop_recording called");
         println!(">>> stop_recording called");
@@ -281,46 +286,31 @@ impl AudioRecorder {
         println!(">>> Mono data: {} samples", mono_data.len());
 
         // Resample to target sample rate if needed
-        let resampled = if source_rate != TARGET_SAMPLE_RATE {
-            println!(">>> Resampling from {} Hz to {} Hz", source_rate, TARGET_SAMPLE_RATE);
-            resample(&mono_data, source_rate, TARGET_SAMPLE_RATE)
+        let rate = if format == AudioFormat::Wav { FOUNDRY_RATE } else { TARGET_SAMPLE_RATE };
+        let resampled = if source_rate != rate {
+            resample(&mono_data, source_rate, rate)
         } else {
             mono_data
         };
 
-        log::info!("Resampled to {} samples at {} Hz", resampled.len(), TARGET_SAMPLE_RATE);
-        println!(">>> Resampled to {} samples at {} Hz (duration: {:.2}s)",
-            resampled.len(),
-            TARGET_SAMPLE_RATE,
-            resampled.len() as f32 / TARGET_SAMPLE_RATE as f32
-        );
-
-        // Check minimum recording duration (at least 0.5 seconds = 8000 samples at 16kHz)
-        const MIN_SAMPLES: usize = 8000;
-        if resampled.len() < MIN_SAMPLES {
-            log::warn!(
-                "Recording too short: {} samples (minimum {}). Duration: {:.2}s",
-                resampled.len(),
-                MIN_SAMPLES,
-                resampled.len() as f32 / TARGET_SAMPLE_RATE as f32
-            );
-            println!(
-                ">>> WARNING: Recording too short: {} samples (minimum {}). Duration: {:.2}s",
-                resampled.len(),
-                MIN_SAMPLES,
-                resampled.len() as f32 / TARGET_SAMPLE_RATE as f32
-            );
+        log::info!("Resampled to {} samples at {} Hz", resampled.len(), rate);
+        if resampled.len() < rate as usize / 2 {
+            log::warn!("Recording too short: {} samples at {} Hz", resampled.len(), rate);
             return Err(format!(
                 "Recording too short ({:.1}s). Please hold the key longer.",
-                resampled.len() as f32 / TARGET_SAMPLE_RATE as f32
+                resampled.len() as f32 / rate as f32
             ));
         }
 
         // MAI-Transcribe-2 does not accept Opus/OGG.
         println!("[latency] audio_copy_mono_resample_ms={:.1}", preparation_started.elapsed().as_secs_f64() * 1000.0);
         let encoding_started = std::time::Instant::now();
-        let result = if use_mp3 { samples_to_mp3(&resampled) } else { samples_to_opus(&resampled) };
-        println!("[latency] audio_encoding_ms={:.1} format={} success={}", encoding_started.elapsed().as_secs_f64() * 1000.0, if use_mp3 { "mp3" } else { "opus" }, result.is_ok());
+        let result = match format {
+            AudioFormat::Wav => samples_to_wav(&resampled, rate),
+            AudioFormat::Mp3 => samples_to_mp3(&resampled),
+            AudioFormat::Ogg => samples_to_opus(&resampled),
+        };
+        println!("[latency] audio_encoding_ms={:.1} format={} success={}", encoding_started.elapsed().as_secs_f64() * 1000.0, format.extension(), result.is_ok());
         if let Ok(ref data) = result {
             println!(">>> Encoded successfully: {} bytes", data.len());
         }
@@ -332,6 +322,7 @@ impl AudioRecorder {
             // A failed send means the worker has already exited; joining reports its result.
             let _ = sender.send(());
         }
+
         let result = match self.recording_thread.take() {
             Some(worker) => worker.join()
                 .map_err(|_| "Audio recording thread panicked".to_string())
@@ -370,6 +361,7 @@ fn build_stream_with_logging<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     buffer: Arc<StdMutex<Vec<f32>>>,
+    capacity: usize,
     sample_counter: Arc<StdMutex<usize>>,
     err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream, String>
@@ -389,7 +381,9 @@ where
                 if let Ok(mut buf) = buffer.lock() {
                     let prev_len = buf.len();
                     // Convert all samples to f32 (keep all channels, we'll convert to mono later)
-                    for sample in data {
+                    // A full streaming buffer is terminal; the sender reports
+                    // overflow instead of committing a truncated utterance.
+                    for sample in data.iter().take(capacity.saturating_sub(prev_len)) {
                         buf.push(f32::from_sample_(*sample));
                     }
 
@@ -484,20 +478,22 @@ fn samples_to_mp3(samples: &[f32]) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
-#[cfg(test)]
-fn samples_to_wav(samples: &[f32]) -> Result<Vec<u8>, String> {
+fn pcm16(sample: f32) -> i16 {
+    (sample * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16
+}
+
+pub(crate) fn samples_to_wav(samples: &[f32], rate: u32) -> Result<Vec<u8>, String> {
     let mut cursor = Cursor::new(Vec::new());
     let spec = hound::WavSpec {
         channels: 1,
-        sample_rate: TARGET_SAMPLE_RATE,
+        sample_rate: rate,
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
     let mut writer = hound::WavWriter::new(&mut cursor, spec)
         .map_err(|error| format!("Failed to create WAV recording: {}", error))?;
     for sample in samples {
-        let pcm = (*sample * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-        writer.write_sample(pcm)
+        writer.write_sample(pcm16(*sample))
             .map_err(|error| format!("Failed to write WAV recording: {}", error))?;
     }
     writer.finalize().map_err(|error| format!("Failed to finalize WAV recording: {}", error))?;
@@ -631,7 +627,7 @@ mod tests {
 
     #[test]
     fn stopping_waits_for_final_audio_and_moves_the_completed_buffer() {
-        for use_mp3 in [false, true] {
+        for format in [AudioFormat::Ogg, AudioFormat::Mp3, AudioFormat::Wav] {
             let mut recorder = AudioRecorder::new_dummy();
             *recorder.is_recording.lock().unwrap() = true;
             let buffer = Arc::clone(&recorder.buffer);
@@ -644,8 +640,13 @@ mod tests {
                 *buffer.lock().unwrap() = vec![0.25; 8000];
                 Ok(())
             }));
-            let audio = recorder.stop_recording(use_mp3).unwrap();
-            assert!(!audio.is_empty());
+            let audio = recorder.stop_recording(format).unwrap();
+            assert_eq!(AudioFormat::detect(&audio).unwrap(), format);
+            if format == AudioFormat::Wav {
+                let reader = hound::WavReader::new(Cursor::new(audio)).unwrap();
+                assert_eq!(reader.spec().sample_rate, 24000);
+                assert_eq!(reader.duration(), 12000);
+            }
             assert!(recorder.buffer.lock().unwrap().is_empty());
             assert!(!*recorder.is_recording.lock().unwrap());
             assert!(recorder.recording_thread.is_none());
@@ -688,7 +689,7 @@ mod tests {
         let started = std::time::Instant::now();
         let audio = samples_to_mp3(&samples).unwrap();
         let encoding_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let wav = samples_to_wav(&samples).unwrap();
+        let wav = samples_to_wav(&samples, TARGET_SAMPLE_RATE).unwrap();
         assert!(audio.len() < wav.len() / 4, "MP3 should be less than 25% of WAV size");
         println!("[mp3-check] duration_secs=10 mp3_bytes={} wav_bytes={} encoding_ms={:.1}", audio.len(), wav.len(), encoding_ms);
 
@@ -731,7 +732,7 @@ mod tests {
 
     #[test]
     fn wav_encoding_preserves_duration_and_pcm_format() {
-        let audio = samples_to_wav(&vec![0.25; 16000]).unwrap();
+        let audio = samples_to_wav(&vec![0.25; 16000], TARGET_SAMPLE_RATE).unwrap();
         let mut reader = hound::WavReader::new(Cursor::new(audio)).unwrap();
         assert_eq!(reader.spec().sample_rate, 16000);
         assert_eq!(reader.spec().channels, 1);
@@ -743,7 +744,7 @@ mod tests {
 
     #[test]
     fn wav_encoding_clamps_out_of_range_samples() {
-        let audio = samples_to_wav(&[-2.0, 0.0, 2.0]).unwrap();
+        let audio = samples_to_wav(&[-2.0, 0.0, 2.0], TARGET_SAMPLE_RATE).unwrap();
         let mut reader = hound::WavReader::new(Cursor::new(audio)).unwrap();
         let samples: Vec<i16> = reader.samples::<i16>().map(Result::unwrap).collect();
         assert_eq!(samples, vec![i16::MIN, 0, i16::MAX]);

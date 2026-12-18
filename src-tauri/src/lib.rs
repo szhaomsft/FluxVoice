@@ -42,7 +42,8 @@ pub fn run() {
                 recorder,
                 injector,
                 screen_context: Mutex::new(None),
-                recording_config: Mutex::new(None),
+                recording: Mutex::new(None),
+                hotkey_release: std::sync::Mutex::new(None),
             });
 
             // Position main window
@@ -126,7 +127,12 @@ pub fn run() {
 
             let mut hotkey_manager = HotkeyManager::new(app.handle().clone())?;
             let registration = store::load_config(app.handle())
-                .and_then(|config| parse_hotkey(&config.hotkey))
+                .and_then(|config| {
+                    if config.foundry.enabled && azure::foundry::validate(&config).is_ok() {
+                        tauri::async_runtime::spawn(azure::foundry::warm_auth());
+                    }
+                    parse_hotkey(&config.hotkey)
+                })
                 .and_then(|(modifiers, key)| {
                     tauri::async_runtime::block_on(hotkey_manager.register(modifiers, key))
                 });
@@ -147,7 +153,6 @@ pub fn run() {
             commands::start_recording,
             commands::stop_recording,
             commands::get_audio_level,
-            commands::transcribe_and_insert,
             commands::open_config_window,
             commands::save_history_item,
             commands::load_history,
